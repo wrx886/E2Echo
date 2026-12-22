@@ -209,25 +209,20 @@ export interface BroadcastMessageRespVo {
 }
 
 /**
- * 广播列表查询条件，对应 {@code BroadcastMessageListReq}。
+ * 广播列表查询条件，对应 client 的 {@code MessageListReqVo}。
+ *
+ * <p>翻页只用单个 {@code cursor}，方向由 {@code order} 决定：降序取 ID 小于它的消息、升序取 ID
+ * 大于它的消息；空串表示从该方向的起点开始。{@code channel} 不传——client 固定为广播通道。</p>
  */
 export interface BroadcastMessageListReq {
   /** 作者公钥列表，空列表表示不按作者过滤。 */
-  from: string[]
+  fromList: string[]
   /** 列表目标：{@link BROADCAST_POST_TO} 是帖子列表，帖子 ID 是该帖子下的评论。 */
-  to: string[]
-  /** 起始时间戳（毫秒，含），空串表示不限制。 */
-  startTimestamp: string
-  /** 结束时间戳（毫秒，含），空串表示不限制。 */
-  endTimestamp: string
-  /** 起始消息 ID，仅返回 ID 大于该值的消息，空串表示不限制。 */
-  startId: string
-  /** 结束消息 ID，仅返回 ID 小于该值的消息，空串表示不限制。 */
-  endId: string
-  /** 排序方向：{@code asc} 从老到新、{@code desc} 从新到老。 */
+  toList: string[]
+  /** 翻页游标，空串表示从该方向的起点开始。 */
+  cursor: string
+  /** 排序方向：{@code asc} 从老到新（默认）、{@code desc} 从新到老。 */
   order: string
-  /** 页码，从 1 开始。 */
-  pageNum: number
   /** 每页条数。 */
   pageSize: number
 }

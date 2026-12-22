@@ -204,12 +204,12 @@ export const useSubscribeStore = defineStore('subscribe', () => {
     loading.value = true
     try {
       const last = posts.value[posts.value.length - 1]
-      const endId = reset ? '' : (last?.id ?? '')
-      if (!reset && endId.length === 0) {
+      const cursor = reset ? '' : (last?.id ?? '')
+      if (!reset && cursor.length === 0) {
         hasMore.value = false
         return
       }
-      const page = await listSubscribeMessages(1, PAGE_SIZE, endId)
+      const page = await listSubscribeMessages(PAGE_SIZE, cursor)
       const items = page.content.filter(isUsable).filter((item) => reset || !knownIds.value.has(item.id))
       posts.value = reset ? items : [...posts.value, ...items]
       hasMore.value = page.content.length >= PAGE_SIZE

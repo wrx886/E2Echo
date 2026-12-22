@@ -94,21 +94,19 @@ export function listBroadcastSubscribes(
 }
 
 /**
- * 拉取订阅流：当前用户订阅的这些作者的帖子。
+ * 拉取订阅流：当前用户订阅的这些作者的帖子，按消息 ID 倒序翻页。
  *
- * @param pageNum  页码，从 1 开始
  * @param pageSize 每页条数
- * @param endId    游标：只取 ID 小于它的帖子，空串表示第一页
+ * @param cursor   游标：只取 ID 小于它的帖子，空串表示第一页
  * @returns 帖子分页结果，验签失败的条目是 null 占位
  */
 export function listSubscribeMessages(
-  pageNum: number,
   pageSize: number,
-  endId = '',
+  cursor = '',
 ): Promise<PageData<BroadcastMessageRespVo | null>> {
   return request<PageData<BroadcastMessageRespVo | null>>({
     method: 'POST',
     url: '/api/broadcast/message/listSubscribe',
-    params: { pageNum, pageSize, endId },
+    params: { pageSize, cursor },
   })
 }

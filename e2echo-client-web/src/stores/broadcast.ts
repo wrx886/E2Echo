@@ -144,25 +144,21 @@ export const useBroadcastStore = defineStore('broadcast', () => {
   // ---------------- 帖子列表 ----------------
 
   /**
-   * 取一页帖子：按更新时间倒序，游标用上一页最后一条的 ID。
+   * 取一页帖子：按消息 ID 倒序，游标用上一页最后一条的 ID。
    *
    * @param author 只看这个作者的帖子，空串表示不限作者
-   * @param endId  游标：只取 ID 小于它的帖子，空串表示从头开始
+   * @param cursor 游标：只取 ID 小于它的帖子，空串表示从头开始
    * @returns 帖子与是否还有更多
    */
   async function fetchPostPage(
     author: string,
-    endId: string,
+    cursor: string,
   ): Promise<{ items: BroadcastMessageRespVo[]; hasMore: boolean }> {
     const page = await listBroadcastMessages({
-      from: author.length > 0 ? [author] : [],
-      to: [BROADCAST_POST_TO],
-      startTimestamp: '',
-      endTimestamp: '',
-      startId: '',
-      endId,
+      fromList: author.length > 0 ? [author] : [],
+      toList: [BROADCAST_POST_TO],
+      cursor,
       order: 'DESC',
-      pageNum: 1,
       pageSize: PAGE_SIZE,
     })
     const items = page.content.filter(isUsable)
@@ -218,12 +214,12 @@ export const useBroadcastStore = defineStore('broadcast', () => {
     postsLoading.value = true
     try {
       const last = posts.value[posts.value.length - 1]
-      const endId = reset ? '' : (last?.id ?? '')
-      if (!reset && endId.length === 0) {
+      const cursor = reset ? '' : (last?.id ?? '')
+      if (!reset && cursor.length === 0) {
         postsHasMore.value = false
         return
       }
-      const page = await fetchPostPage('', endId)
+      const page = await fetchPostPage('', cursor)
       posts.value = reset ? page.items : [...posts.value, ...page.items]
       postsHasMore.value = page.hasMore
     } finally {
@@ -356,8 +352,8 @@ export const useBroadcastStore = defineStore('broadcast', () => {
   /**
    * 加载某个帖子的评论，游标用上一页最后一条的 ID。
    *
-   * <p>排序方向看 {@link commentsOrder}：倒序用 {@code endId}（只取 ID 更小的），正序用
-   * {@code startId}（只取 ID 更大的）——方向和游标必须配套，否则翻页会一直停在第一页。</p>
+   * <p>排序方向看 {@link commentsOrder}：倒序取 ID 更小的、正序取 ID 更大的。新契约下方向由
+   * {@code order} 决定，同一个 {@code cursor} 两种方向都能用，不再需要分别传 startId/endId。</p>
    *
    * @param postId 帖子消息 ID
    * @param reset  是否重新从头加载
@@ -377,14 +373,10 @@ export const useBroadcastStore = defineStore('broadcast', () => {
       const order = commentsOrder.value
 
       const page = await listBroadcastMessages({
-        from: [],
-        to: [postId],
-        startTimestamp: '',
-        endTimestamp: '',
-        startId: order === 'ASC' ? cursor : '',
-        endId: order === 'DESC' ? cursor : '',
+        fromList: [],
+        toList: [postId],
+        cursor,
         order,
-        pageNum: 1,
         pageSize: PAGE_SIZE,
       })
 
@@ -461,12 +453,12 @@ export const useBroadcastStore = defineStore('broadcast', () => {
     userPostsLoading.value = true
     try {
       const last = userPosts.value[userPosts.value.length - 1]
-      const endId = reset ? '' : (last?.id ?? '')
-      if (!reset && endId.length === 0) {
+      const cursor = reset ? '' : (last?.id ?? '')
+      if (!reset && cursor.length === 0) {
         userPostsHasMore.value = false
         return
       }
-      const page = await fetchPostPage(uid, endId)
+      const page = await fetchPostPage(uid, cursor)
       userPosts.value = reset ? page.items : [...userPosts.value, ...page.items]
       userPostsHasMore.value = page.hasMore
     } finally {
