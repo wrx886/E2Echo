@@ -148,29 +148,21 @@ class MessageControllerTest {
     }
 
     /**
-     * 按本次测试的接收者公钥与条件分页查询，把结果限定在本次测试写入的数据上。
+     * 按本次测试的接收者公钥与条件查询，把结果限定在本次测试写入的数据上。
      *
-     * @param channel        消息通道，传入 {@code null} 或空白可用于校验必填限制
-     * @param startTimestamp 起始时间戳（毫秒），可为 {@code null}
-     * @param endTimestamp   结束时间戳（毫秒），可为 {@code null}
-     * @param startId        起始消息 ID，可为 {@code null}
-     * @param order          排序方向，可为 {@code null}（默认升序）
-     * @param pageNum        页码，从 1 开始
-     * @param pageSize       每页条数
+     * @param channel  消息通道，传入 {@code null} 或空白可用于校验必填限制
+     * @param cursor   翻页游标，可为 {@code null}
+     * @param order    排序方向，可为 {@code null}（默认升序）
+     * @param pageSize 每页条数
      * @return 分页查询结果
      */
-    private Page<EccMessage> list(String channel, String startTimestamp, String endTimestamp,
-            String startId, String order, int pageNum, int pageSize) {
+    private Page<EccMessage> list(String channel, String cursor, String order, int pageSize) {
         return messageController.list(new MessageListReqVo(
                 null,                                     // fromList
                 List.of(receiverKeyPair.publicKeyHex()),  // toList
                 channel,
-                startTimestamp,
-                endTimestamp,
-                startId,
-                null,                                     // endId
+                cursor,
                 order,
-                pageNum,
                 pageSize)).data();
     }
 
@@ -346,10 +338,10 @@ class MessageControllerTest {
     }
 
     /**
-     * 分页查询消息接口的测试。
+     * 游标查询消息接口的测试。
      */
     @Nested
-    @DisplayName("分页查询消息")
+    @DisplayName("游标查询消息")
     class ListByPage {
 
         /**
@@ -367,45 +359,42 @@ class MessageControllerTest {
                     List.of(senderKeyPair.publicKeyHex()),    // fromList
                     List.of(receiverKeyPair.publicKeyHex()),  // toList
                     PRIVATE_CHANNEL,                          // channel
-                    null,                                     // startTimestamp
-                    null,                                     // endTimestamp
-                    null,                                     // startId
-                    null,                                     // endId
+                    null,                                     // cursor
                     null,                                     // order
-                    1,                                        // pageNum
                     10                                        // pageSize
             )).data();
             assertThat(privatePage.getTotalElements()).isEqualTo(2);
             assertThat(privatePage.getContent())
                     .allSatisfy(eccMessage -> assertThat(eccMessage.getChannel()).isEqualTo(PRIVATE_CHANNEL));
 
-            Page<EccMessage> groupPage = list("group", null, null, null, null, 1, 10);
+            Page<EccMessage> groupPage = list("group", null, null, 10);
             assertThat(groupPage.getTotalElements()).isEqualTo(1);
         }
 
         /**
-         * 校验时间区间与起始 ID 两个过滤条件。
+         * 校验用 IdUtil.timestampPrefix 生成的时间前缀作为首个 cursor 时的边界语义。
          */
         @Test
-        @DisplayName("按时间区间与起始 ID 过滤")
-        void filtersByTimestampAndStartId() {
+        @DisplayName("用 timestampPrefix 作为首游标：升序含该毫秒及之后、降序只含更早的")
+        void usesTimestampPrefixAsInitialCursor() {
             long base = System.currentTimeMillis();
             Message first = persistMessage(base, PRIVATE_CHANNEL);
             Message second = persistMessage(base + 1_000, PRIVATE_CHANNEL);
             Message secondInSameMillisecond = persistMessage(base + 1_000, PRIVATE_CHANNEL);
-            persistMessage(base + 2_000, PRIVATE_CHANNEL);
+            Message third = persistMessage(base + 2_000, PRIVATE_CHANNEL);
 
-            // 起始与结束时间戳均包含边界，同一毫秒内的消息也要全部命中
-            Page<EccMessage> ranged = list(PRIVATE_CHANNEL, Long.toString(base + 1_000),
-                    Long.toString(base + 1_000), null, null, 1, 10);
+            // 升序：id > prefix(base+1000)，同一毫秒内的两条与更晚的一条都要命中（ID 不会等于前缀）
+            Page<EccMessage> ranged = list(PRIVATE_CHANNEL,
+                    IdUtil.timestampPrefix(base + 1_000), null, 10);
             assertThat(ranged.getContent()).extracting(EccMessage::getId)
-                    .containsExactlyInAnyOrder(second.getMessageId(), secondInSameMillisecond.getMessageId());
+                    .containsExactlyInAnyOrder(second.getMessageId(),
+                            secondInSameMillisecond.getMessageId(), third.getMessageId());
 
-            // 只返回 ID 大于该值的消息
-            Page<EccMessage> afterFirst = list(PRIVATE_CHANNEL, null, null, first.getMessageId(), null, 1, 10);
-            assertThat(afterFirst.getTotalElements()).isEqualTo(2);
-            assertThat(afterFirst.getContent()).extracting(EccMessage::getId)
-                    .allSatisfy(id -> assertThat(id).isGreaterThan(first.getMessageId()));
+            // 降序：id < prefix(base+1000)，只保留更早的 first
+            Page<EccMessage> before = list(PRIVATE_CHANNEL,
+                    IdUtil.timestampPrefix(base + 1_000), "desc", 10);
+            assertThat(before.getContent()).extracting(EccMessage::getId)
+                    .containsExactly(first.getMessageId());
         }
 
         /**
@@ -425,155 +414,121 @@ class MessageControllerTest {
                     List.of(senderKeyPair.publicKeyHex()),  // fromList
                     null,                                   // toList
                     USERINFO_CHANNEL,                       // channel
-                    null,                                   // startTimestamp
-                    null,                                   // endTimestamp
-                    null,                                   // startId
-                    null,                                   // endId
+                    null,                                   // cursor
                     "desc",                                 // order
-                    1,                                      // pageNum
                     1                                       // pageSize
             )).data();
             assertThat(latest.getContent()).extracting(EccMessage::getId)
                     .containsExactly(third.getMessageId());
 
             // 整页倒序：从新到老
-            Page<EccMessage> all = list(USERINFO_CHANNEL, null, null, null, "desc", 1, 10);
+            Page<EccMessage> all = list(USERINFO_CHANNEL, null, "desc", 10);
             assertThat(all.getContent()).extracting(EccMessage::getId)
                     .containsExactly(third.getMessageId(), second.getMessageId(), first.getMessageId());
 
             // 排序方向不区分大小写
-            Page<EccMessage> upperCase = list(USERINFO_CHANNEL, null, null, null, "DESC", 1, 10);
+            Page<EccMessage> upperCase = list(USERINFO_CHANNEL, null, "DESC", 10);
             assertThat(upperCase.getContent()).extracting(EccMessage::getId)
                     .containsExactly(third.getMessageId(), second.getMessageId(), first.getMessageId());
 
             // 不传排序方向时默认升序，取第一条即最早一条
-            Page<EccMessage> oldest = list(USERINFO_CHANNEL, null, null, null, null, 1, 1);
+            Page<EccMessage> oldest = list(USERINFO_CHANNEL, null, null, 1);
             assertThat(oldest.getContent()).extracting(EccMessage::getId)
                     .containsExactly(first.getMessageId());
         }
 
         /**
-         * 校验降序翻页：把上一页最后一条的消息 ID 作为结束 ID，下一页接着取更早的消息；
-         * 起始 ID 与结束 ID 也可以同时使用，把结果限定在某一段消息内。
+         * 校验同一个 cursor 配合 order 实现双向翻页：降序取更小的 ID，升序取更大的 ID。
          */
         @Test
-        @DisplayName("降序翻页：结束 ID 作为游标继续取更早的消息")
-        void pagesBackwardWithEndId() {
+        @DisplayName("游标翻页：同一 cursor 配合 order 实现双向翻页")
+        void pagesWithCursorInBothDirections() {
             long base = System.currentTimeMillis();
             Message first = persistMessage(base, PRIVATE_CHANNEL);
             Message second = persistMessage(base + 1_000, PRIVATE_CHANNEL);
             Message third = persistMessage(base + 2_000, PRIVATE_CHANNEL);
 
             // 第一页：最新的两条，从新到老
-            Page<EccMessage> firstPage = list(PRIVATE_CHANNEL, null, null, null, "desc", 1, 2);
+            Page<EccMessage> firstPage = list(PRIVATE_CHANNEL, null, "desc", 2);
             assertThat(firstPage.getContent()).extracting(EccMessage::getId)
                     .containsExactly(third.getMessageId(), second.getMessageId());
 
-            // 第二页：以第一页最后一条为结束 ID，继续取更早的消息
+            // 第二页：以第一页最后一条为 cursor，降序继续取更早的消息
             Page<EccMessage> secondPage = messageController.list(new MessageListReqVo(
                     null,                                     // fromList
                     List.of(receiverKeyPair.publicKeyHex()),  // toList
                     PRIVATE_CHANNEL,                          // channel
-                    null,                                     // startTimestamp
-                    null,                                     // endTimestamp
-                    null,                                     // startId
-                    second.getMessageId(),                    // endId：上一页最后一条
+                    second.getMessageId(),                    // cursor：上一页最后一条
                     "desc",                                   // order
-                    1,                                        // pageNum
                     2                                         // pageSize
             )).data();
             assertThat(secondPage.getContent()).extracting(EccMessage::getId)
                     .containsExactly(first.getMessageId());
 
-            // 两个游标可同时使用：只取 ID 位于 first 与 third 之间的消息
-            Page<EccMessage> window = messageController.list(new MessageListReqVo(
+            // 同一 cursor 换成升序：取 ID 更大的消息（单游标只能单向，不再支持两端夹逼）
+            Page<EccMessage> forward = messageController.list(new MessageListReqVo(
                     null,                                     // fromList
                     List.of(receiverKeyPair.publicKeyHex()),  // toList
                     PRIVATE_CHANNEL,                          // channel
-                    null,                                     // startTimestamp
-                    null,                                     // endTimestamp
-                    first.getMessageId(),                     // startId
-                    third.getMessageId(),                     // endId
+                    first.getMessageId(),                     // cursor
                     "asc",                                    // order
-                    1,                                        // pageNum
                     10                                        // pageSize
             )).data();
-            assertThat(window.getContent()).extracting(EccMessage::getId)
-                    .containsExactly(second.getMessageId());
+            assertThat(forward.getContent()).extracting(EccMessage::getId)
+                    .containsExactly(second.getMessageId(), third.getMessageId());
         }
 
         /**
-         * 校验结果按消息 ID 升序排列，且分页元信息正确。
+         * 校验结果按消息 ID 升序排列，翻页由游标完成。
          */
         @Test
-        @DisplayName("按 ID 升序返回，并正确分页")
-        void sortsByIdAndPaginates() {
+        @DisplayName("按 ID 升序返回，用游标翻页")
+        void sortsByIdAndUsesCursor() {
             long base = System.currentTimeMillis();
             Message first = persistMessage(base, PRIVATE_CHANNEL);
             Message second = persistMessage(base + 1_000, PRIVATE_CHANNEL);
             Message third = persistMessage(base + 2_000, PRIVATE_CHANNEL);
 
-            Page<EccMessage> pageOne = list(PRIVATE_CHANNEL, null, null, null, null, 1, 2);
-            assertThat(pageOne.getContent()).extracting(EccMessage::getId)
+            Page<EccMessage> firstBatch = list(PRIVATE_CHANNEL, null, null, 2);
+            assertThat(firstBatch.getContent()).extracting(EccMessage::getId)
                     .containsExactly(first.getMessageId(), second.getMessageId());
-            assertThat(pageOne.getTotalElements()).isEqualTo(3);
-            assertThat(pageOne.getTotalPages()).isEqualTo(2);
-            assertThat(pageOne.getNumber()).isZero();
-            assertThat(pageOne.getSize()).isEqualTo(2);
+            assertThat(firstBatch.getTotalElements()).isEqualTo(3);
+            assertThat(firstBatch.getNumber()).isZero();
+            assertThat(firstBatch.getSize()).isEqualTo(2);
 
-            Page<EccMessage> pageTwo = list(PRIVATE_CHANNEL, null, null, null, null, 2, 2);
-            assertThat(pageTwo.getContent()).extracting(EccMessage::getId)
+            // 第二批：以第一批最后一条为游标，升序继续取更晚的消息
+            Page<EccMessage> secondBatch = list(PRIVATE_CHANNEL, second.getMessageId(), null, 2);
+            assertThat(secondBatch.getContent()).extracting(EccMessage::getId)
                     .containsExactly(third.getMessageId());
+            assertThat(secondBatch.getNumber()).isZero();
         }
 
         /**
-         * 校验非法的分页参数、时间戳参数，以及分页深度限制的边界值。
+         * 校验非法的每页条数与排序方向参数。
          */
         @Test
         @DisplayName("参数非法：抛出业务异常")
         void throwsWhenArgumentsInvalid() {
-            assertThatThrownBy(() -> list(null, null, null, null, null, 1, 10))
+            assertThatThrownBy(() -> list(null, null, null, 10))
                     .isInstanceOf(E2EchoException.class)
                     .hasMessage("消息通道不能为空！");
 
-            assertThatThrownBy(() -> list(" ", null, null, null, null, 1, 10))
+            assertThatThrownBy(() -> list(" ", null, null, 10))
                     .isInstanceOf(E2EchoException.class)
                     .hasMessage("消息通道不能为空！");
 
-            assertThatThrownBy(() -> list(PRIVATE_CHANNEL, null, null, null, null, 0, 10))
-                    .isInstanceOf(E2EchoException.class)
-                    .hasMessage("页码必须大于等于 1！");
-
-            assertThatThrownBy(() -> list(PRIVATE_CHANNEL, null, null, null, null, 1, 0))
+            assertThatThrownBy(() -> list(PRIVATE_CHANNEL, null, null, 0))
                     .isInstanceOf(E2EchoException.class)
                     .hasMessage("每页条数必须大于等于 1！");
 
-            // 分页深度限制：页码不超过 16、每页条数不超过 256
-            assertThatThrownBy(() -> list(PRIVATE_CHANNEL, null, null, null, null, 17, 10))
-                    .isInstanceOf(E2EchoException.class)
-                    .hasMessage("页码不能超过 16！");
-
-            assertThatThrownBy(() -> list(PRIVATE_CHANNEL, null, null, null, null, 1, 257))
+            assertThatThrownBy(() -> list(PRIVATE_CHANNEL, null, null, 257))
                     .isInstanceOf(E2EchoException.class)
                     .hasMessage("每页条数不能超过 256！");
 
-            // 边界值本身允许：最后一页与最大每页条数不会报错
-            assertThat(list(PRIVATE_CHANNEL, null, null, null, null, 16, 256).getContent()).isEmpty();
+            // 边界值本身允许：最大每页条数不会报错
+            assertThat(list(PRIVATE_CHANNEL, null, null, 256).getContent()).isEmpty();
 
-            assertThatThrownBy(() -> list(PRIVATE_CHANNEL, "abc", null, null, null, 1, 10))
-                    .isInstanceOf(E2EchoException.class)
-                    .hasMessage("时间戳格式错误：abc");
-
-            assertThatThrownBy(() -> list(PRIVATE_CHANNEL, "-1", null, null, null, 1, 10))
-                    .isInstanceOf(E2EchoException.class)
-                    .hasMessage("时间戳不能为负数：-1");
-
-            assertThatThrownBy(() -> list(PRIVATE_CHANNEL, null, Long.toString(Long.MAX_VALUE),
-                    null, null, 1, 10))
-                    .isInstanceOf(E2EchoException.class)
-                    .hasMessage("时间戳超出范围：" + Long.MAX_VALUE);
-
-            assertThatThrownBy(() -> list(PRIVATE_CHANNEL, null, null, null, "unknown", 1, 10))
+            assertThatThrownBy(() -> list(PRIVATE_CHANNEL, null, "unknown", 10))
                     .isInstanceOf(E2EchoException.class)
                     .hasMessage("排序方向只能是 asc 或 desc：unknown");
         }

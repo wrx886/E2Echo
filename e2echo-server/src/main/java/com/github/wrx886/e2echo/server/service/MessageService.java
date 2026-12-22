@@ -37,11 +37,6 @@ import lombok.RequiredArgsConstructor;
 public class MessageService {
 
     /**
-     * 页码上限：offset 越深查询越慢，更靠后的数据应该用游标翻页。
-     */
-    private static final int MAX_PAGE_NUM = 16;
-
-    /**
      * 每页条数上限。
      */
     private static final int MAX_PAGE_SIZE = 256;
@@ -88,43 +83,33 @@ public class MessageService {
     }
 
     /**
-     * 按条件分页查询消息列表。
+     * 按条件查询消息列表，翻页只使用游标，不再使用 offset 分页。
      *
      * <p>{@code channel} 必须提供，{@code from}、{@code to} 等其余过滤条件可选，条件为空时不参与
-     * 过滤。结果按消息 ID 排序：ID 前 16 位为定长的
-     * 十六进制时间戳，其字典序与时间顺序一致，因此无需额外按时间戳排序即可保证时间先后。
-     * 升序即从老到新，降序即从新到老。消息 ID 已全局唯一，本身就能保证完整全序和翻页稳定性，
-     * 无需再按主键排序。</p>
+     * 过滤。结果按消息 ID 排序：ID 前 16 位为定长的十六进制时间戳，其字典序与时间顺序一致，因此
+     * 无需额外按时间戳排序即可保证时间先后。升序即从老到新，降序即从新到老。消息 ID 已全局唯一，
+     * 本身就能保证完整全序和翻页稳定性，无需再按主键排序。</p>
      *
-     * <p>{@code startId}、{@code endId} 是分页游标，按排序方向选用：升序时把上一页最后一条的 ID
-     * 作为 {@code startId}（只取更大的），降序时作为 {@code endId}（只取更小的），这样翻页不会
-     * 取到已经取过的消息。</p>
+     * <p>{@code cursor} 是唯一游标，方向由 {@code order} 决定：升序时取 ID 大于 cursor 的消息
+     * （传入上一批最后一条的 ID），降序时取 ID 小于 cursor 的消息（传入上一批最后一条的 ID），
+     * 这样翻页不会取到已经取过的消息。cursor 为空表示从该方向的起点开始。</p>
      *
-     * <p>{@code startTimestamp}、{@code endTimestamp} 仍按毫秒时间语义接收，服务层会将它们转换为
-     * 消息 ID 的字典序上下界，从而继续使用 {@code message_id} 上的索引。</p>
+     * <p>消息 ID 前 16 位是定长的十六进制时间戳，要按时间起点拉取时可直接用
+     * {@code IdUtil.timestampPrefix(毫秒时间戳)} 生成的值作为首个 cursor，之后再传每批最后一条的
+     * ID，无需额外的时间参数。</p>
      *
-     * <p>分页深度有限制：页码不超过 {@value #MAX_PAGE_NUM}、每页条数不超过
-     * {@value #MAX_PAGE_SIZE}，限制的是 offset 深翻页的开销，取更靠后的数据应该用游标。</p>
+     * <p>每页条数不超过 {@value #MAX_PAGE_SIZE}。</p>
      *
-     * @param reqVo 分页查询参数
-     * @return 分页后的消息视图
-     * @throws E2EchoException 通道为空、时间戳格式错误、排序方向非法、页码或每页条数超出范围
+     * @param reqVo 查询参数
+     * @return 消息视图的分页包装（页码恒为 0）
+     * @throws E2EchoException 通道为空、排序方向非法或每页条数超出范围
      */
     public Page<EccMessage> list(MessageListReqVo reqVo) {
         if (reqVo.channel() == null || reqVo.channel().isBlank()) {
             throw new E2EchoException("消息通道不能为空！");
         }
 
-        // 页码与每页条数是必填项：缺省按 0 处理，与越界一样落到下面的范围校验
-        int pageNum = reqVo.pageNum() == null ? 0 : reqVo.pageNum();
         int pageSize = reqVo.pageSize() == null ? 0 : reqVo.pageSize();
-
-        if (pageNum < 1) {
-            throw new E2EchoException("页码必须大于等于 1！");
-        }
-        if (pageNum > MAX_PAGE_NUM) {
-            throw new E2EchoException("页码不能超过 " + MAX_PAGE_NUM + "！");
-        }
         if (pageSize < 1) {
             throw new E2EchoException("每页条数必须大于等于 1！");
         }
@@ -132,8 +117,6 @@ public class MessageService {
             throw new E2EchoException("每页条数不能超过 " + MAX_PAGE_SIZE + "！");
         }
 
-        String startIdFromTimestamp = parseTimestampPrefix(reqVo.startTimestamp(), 0);
-        String endIdFromTimestamp = parseTimestampPrefix(reqVo.endTimestamp(), 1);
         Sort.Direction direction = parseOrder(reqVo.order());
 
         Specification<Message> specification = (root, query, cb) -> {
@@ -145,24 +128,22 @@ public class MessageService {
                 predicates.add(root.get("to").in(reqVo.toList()));
             }
             predicates.add(cb.equal(root.get("channel"), reqVo.channel()));
-            if (startIdFromTimestamp != null) {
-                predicates.add(cb.greaterThanOrEqualTo(root.get("messageId"), startIdFromTimestamp));
-            }
-            if (endIdFromTimestamp != null) {
-                predicates.add(cb.lessThan(root.get("messageId"), endIdFromTimestamp));
-            }
-            if (reqVo.startId() != null && !reqVo.startId().isBlank()) {
-                predicates.add(cb.greaterThan(root.get("messageId"), reqVo.startId()));
-            }
-            if (reqVo.endId() != null && !reqVo.endId().isBlank()) {
-                predicates.add(cb.lessThan(root.get("messageId"), reqVo.endId()));
+            // 单一游标配合排序方向：升序向前翻取更大的 ID，降序向前翻取更小的 ID
+            String cursor = reqVo.cursor();
+            if (cursor != null && !cursor.isBlank()) {
+                if (direction == Sort.Direction.ASC) {
+                    predicates.add(cb.greaterThan(root.get("messageId"), cursor));
+                } else {
+                    predicates.add(cb.lessThan(root.get("messageId"), cursor));
+                }
             }
             return cb.and(predicates.toArray(new Predicate[0]));
         };
 
         // 消息 ID 已全局唯一，单一排序键即可保证完整全序和稳定的分页边界
         Sort sort = Sort.by(direction, "messageId");
-        Pageable pageable = PageRequest.of(pageNum - 1, pageSize, sort);
+        // 不再按页码计算 offset：始终取第一页，翻页完全交给游标
+        Pageable pageable = PageRequest.of(0, pageSize, sort);
         return messageRepository.findAll(specification, pageable).map(this::toView);
     }
 
@@ -218,34 +199,6 @@ public class MessageService {
     private void requireText(String value, String name) {
         if (value == null || value.isBlank()) {
             throw new E2EchoException("消息字段不完整：" + name + "！");
-        }
-    }
-
-    /**
-     * 将十进制毫秒时间戳字符串解析并转换为消息 ID 前缀。
-     *
-     * <p>起始时间直接取当前毫秒前缀作为包含下界；结束时间加一后取前缀作为开区间上界，
-     * 从而覆盖结束毫秒内的所有消息 ID。</p>
-     *
-     * @param value           时间戳字符串，为空时返回 {@code null}
-     * @param timestampOffset 时间戳偏移量，起始边界为 0，结束边界为 1
-     * @return 消息 ID 前缀，或 {@code null}
-     * @throws E2EchoException 字符串不是合法的十进制数字、时间戳为负数或偏移后超出范围
-     */
-    private String parseTimestampPrefix(String value, long timestampOffset) {
-        if (value == null || value.isBlank()) {
-            return null;
-        }
-        try {
-            long timestamp = Long.parseLong(value);
-            if (timestamp < 0) {
-                throw new E2EchoException("时间戳不能为负数：" + value);
-            }
-            return IdUtil.timestampPrefix(Math.addExact(timestamp, timestampOffset));
-        } catch (NumberFormatException e) {
-            throw new E2EchoException("时间戳格式错误：" + value);
-        } catch (ArithmeticException e) {
-            throw new E2EchoException("时间戳超出范围：" + value);
         }
     }
 

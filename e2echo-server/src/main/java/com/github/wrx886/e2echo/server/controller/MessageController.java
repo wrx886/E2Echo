@@ -61,11 +61,12 @@ public class MessageController {
      * {@code channel=USERINFO}、{@code fromList={用户公钥}}、{@code order=desc}、
      * {@code pageSize=1}。</p>
      *
-     * <p>翻页时按排序方向选游标：升序用 {@code startId}（上一页最后一条的消息 ID，只取更大的），
-     * 降序用 {@code endId}（只取更小的）。</p>
+     * <p>翻页只使用 {@code cursor}，方向由 {@code order} 决定：升序取 ID 大于 cursor 的消息，降序取
+     * ID 小于 cursor 的消息；cursor 为空表示从该方向的起点开始。要按时间起点拉取时，可用
+     * {@code IdUtil.timestampPrefix(毫秒时间戳)} 作为首个 cursor，之后传每批最后一条的 ID。</p>
      *
-     * <p>查询条件较多，因此用请求体接收（见 {@link MessageListReqVo}），并以 POST 提交；分页深度
-     * 也有限制：每页不超过 256 条、页码不超过 16，要取更深的数据请用游标翻页。</p>
+     * <p>查询条件较多，因此用请求体接收（见 {@link MessageListReqVo}），并以 POST 提交；每页不超过
+     * 256 条，更靠后的数据请用游标翻页。</p>
      *
      * @param reqVo 分页查询参数
      * @return 分页消息列表
