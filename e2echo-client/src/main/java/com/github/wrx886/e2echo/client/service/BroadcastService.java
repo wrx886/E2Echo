@@ -7,7 +7,6 @@ import com.github.wrx886.e2echo.client.exception.E2EchoException;
 import com.github.wrx886.e2echo.client.result.PageData;
 import com.github.wrx886.e2echo.client.vo.broadcast.BroadcastMessageVo;
 import com.github.wrx886.e2echo.client.vo.broadcast.BroadcastUserinfo;
-import com.github.wrx886.e2echo.client.vo.req.BroadcastMessageListReq;
 import com.github.wrx886.e2echo.client.vo.req.MessageListReqVo;
 import com.github.wrx886.e2echo.client.vo.resp.BroadcastMessageRespVo;
 import com.github.wrx886.e2echo.client.vo.resp.BroadcastUserinfoRespVo;
@@ -48,7 +47,7 @@ public class BroadcastService {
      *
      * <p>帖子没有具体接收者，而服务端要求 {@code to} 非空，所以用 {@code *} 占位。发帖时调用方传空
      * 字符串，这里会换成它；拉帖子列表时调用方要自己传 {@code *}（列表查询按 {@code to} 区分帖子和
-     * 评论，不再做空串转换，见 {@link #listMessage(BroadcastMessageListReq)}）。</p>
+     * 评论，不再做空串转换，见 {@link #listMessage(MessageListReqVo)}）。</p>
      */
     private static final String POST_TO = "*";
 
@@ -80,12 +79,8 @@ public class BroadcastService {
                 List.of(uid),
                 null,
                 ChannelEnum.BROADCAST_USERINFO_NONE.name(),
-                null,
-                null,
-                null,
-                null,
+                null,   // cursor：取最新一条，无需游标
                 "DESC",
-                1,
                 1
         ));
 
@@ -195,28 +190,33 @@ public class BroadcastService {
     }
 
     /**
-     * 分页查询广播消息列表：{@code to} 传 {@code *} 是帖子列表，传帖子 ID 是该帖子下的评论；{@code from}
-     * 传作者公钥列表就只看这些人的帖子/评论，传空列表表示不按作者过滤。
+     * 分页查询广播消息列表：{@code toList} 传 {@code *} 是帖子列表，传帖子 ID 是该帖子下的评论；
+     * {@code fromList} 传作者公钥列表就只看这些人的帖子/评论，传空列表表示不按作者过滤。
      *
      * <p>每一条都会验签，验签失败（或正文解析失败）的那条在结果里占位为 {@code null}，这样前端还能
      * 按顺序展示其余消息，不会因为一条坏数据整页失败。</p>
      *
-     * @param req 查询条件（作者、目标、时间范围、游标、分页）；目标含 {@code *} 时查帖子列表
+     * <p>请求体直接复用 {@link MessageListReqVo}，翻页用 {@code cursor} + {@code order}；{@code channel}
+     * 由这里固定为广播消息通道，前端不用传；传了则必须是该值，否则拒绝，避免静默忽略不一致的通道。
+     * 服务端始终返回第一页，翻页完全靠游标。</p>
+     *
+     * @param req 查询条件（作者、目标、游标、排序、分页）；目标含 {@code *} 时查帖子列表
      * @return 广播消息分页结果，坏数据对应 {@code null}
+     * @throws E2EchoException 请求里带了与广播消息通道不一致的 {@code channel}
      */
-    public PageData<BroadcastMessageRespVo> listMessage(@Valid BroadcastMessageListReq req) {
+    public PageData<BroadcastMessageRespVo> listMessage(MessageListReqVo req) {
         // 不用按类型过滤：帖子/评论与用户资料分属不同通道，通道已经把它们分开了
-        // 拉取消息
+        // channel 固定为广播消息通道：不传就用固定值，传了必须一致，否则说明调用方搞错了通道
+        if (StringUtils.hasText(req.channel()) && !ChannelEnum.BROADCAST_MESSAGE_NONE.name().equals(req.channel())) {
+            throw new E2EchoException("广播消息列表的通道只能是 " + ChannelEnum.BROADCAST_MESSAGE_NONE.name() + "！");
+        }
+
         PageData<EccMessage> eccMessages = messageApi.list(new MessageListReqVo(
-                req.from(),
-                req.to(),
+                req.fromList(),
+                req.toList(),
                 ChannelEnum.BROADCAST_MESSAGE_NONE.name(),
-                req.startTimestamp(),
-                req.endTimestamp(),
-                req.startId(),
-                req.endId(),
+                req.cursor(),
                 req.order(),
-                req.pageNum(),
                 req.pageSize()
         ));
 
@@ -252,30 +252,27 @@ public class BroadcastService {
     /**
      * 拉取订阅流：当前用户订阅的这些作者的帖子，外加自己的帖子，按消息 ID 倒序分页。
      *
-     * <p>服务端不知道订阅关系，所以这里把订阅的作者列表当成 {@code from} 过滤条件传下去；{@code to}
-     * 固定传 {@code *}，只取帖子、不含评论。{@code endId} 是倒序翻页的游标（只取 ID 更小的）。</p>
+     * <p>服务端不知道订阅关系，所以这里把订阅的作者列表当成 {@code fromList} 过滤条件传下去；
+     * {@code toList} 固定传 {@code *}，只取帖子、不含评论。{@code cursor} 是倒序翻页的游标（只取 ID
+     * 更小的）。</p>
      *
-     * <p>列表里一定会带上自己：服务端把空的 {@code from} 当作"不过滤"，不带占位就会拉到所有人的帖子；
-     * 拿自己当占位，订阅流默认也就包含了自己的帖子。</p>
+     * <p>列表里一定会带上自己：服务端把空的 {@code fromList} 当作"不过滤"，不带占位就会拉到所有人的
+     * 帖子；拿自己当占位，订阅流默认也就包含了自己的帖子。</p>
      *
-     * @param pageNum  页码，从 1 开始
      * @param pageSize 每页条数
-     * @param endId    结束消息 ID，仅返回 ID 小于该值的消息，为空表示第一页
+     * @param cursor   翻页游标，仅返回 ID 小于该值的消息，为空表示第一页
      * @return 广播帖子分页结果
      */
-    public PageData<BroadcastMessageRespVo> listSubscribeMessage(int pageNum, int pageSize, String endId) {
+    public PageData<BroadcastMessageRespVo> listSubscribeMessage(int pageSize, String cursor) {
         List<String> subscribedPublicKey = new ArrayList<>(subscribeService.listSubscribedPublicKey());
-        // 服务端把空的 from 当成不过滤（会拉到所有人），所以至少要放一个；这里放自己，订阅流默认也有自己的帖子
+        // 服务端把空的 fromList 当成不过滤（会拉到所有人），所以至少要放一个；这里放自己，订阅流默认也有自己的帖子
         subscribedPublicKey.add(currentOwner());
-        return listMessage(new BroadcastMessageListReq(
+        return listMessage(new MessageListReqVo(
                 subscribedPublicKey,
                 List.of(POST_TO),
-                null,
-                null,
-                null,
-                endId,
+                null,       // channel 由 listMessage 固定为广播消息通道
+                cursor,
                 "DESC",
-                pageNum,
                 pageSize
         ));
     }

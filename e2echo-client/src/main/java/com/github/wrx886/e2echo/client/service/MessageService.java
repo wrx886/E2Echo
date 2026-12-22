@@ -200,9 +200,10 @@ public class MessageService {
     /**
      * 拉取消息：按私聊、群聊两个通道，分批拉取上次拉取时间之后的消息。
      *
-     * <p>服务端按游标只返回 ID 大于该值的消息，所以这里必须按 ID 升序（从老到新）拉取、并拿本批
-     * 最大 ID 作为下一次的游标，才能保证不重不漏；若按降序拉，第一批拿到的是最新的消息，游标取最大
-     * ID 后下一批必然为空，超过一批的消息会被静默丢弃。</p>
+     * <p>服务端按单游标 + 排序方向过滤，所以这里必须按 ID 升序（从老到新）拉取、并拿本批最大 ID 作为
+     * 下一次的游标，才能保证不重不漏；若按降序拉，第一批拿到的是最新的消息，游标取最大 ID 后下一批
+     * 必然为空，超过一批的消息会被静默丢弃。首个游标用时间前缀 {@code IdUtil.timestampPrefix} 生成，
+     * 覆盖上次拉取时间之后的消息；切换通道时要把游标重置回该时间前缀。</p>
      *
      * <p>每批按消息 ID 升序处理：验签、去重、解密入库，单条失败只记录日志、不影响整批。一批拉满就
      * 继续拉，拉到不满一批说明该通道已经拉完，再切换到下一个通道；两个通道都拉完后更新上次拉取时间，
@@ -211,15 +212,16 @@ public class MessageService {
     public void pullMessage() {
         final MessageService self = selfProvider.getObject();
 
-        // 获取上次更新时间并减去 60 作为窗口
-        String lastPullTime = Long.toString(Optional.ofNullable(sysParamService.find(SysParamEnum.LAST_PULL_TIME))
-                .map(Long::parseLong).orElse(System.currentTimeMillis()) - Const.MAX_MESSAGE_DIFF_MS);
+        // 获取上次更新时间并减去 60 作为窗口：用时间前缀作首个游标，覆盖该时刻及之后的消息
+        long lastPullTimeMillis = Optional.ofNullable(sysParamService.find(SysParamEnum.LAST_PULL_TIME))
+                .map(Long::parseLong).orElse(System.currentTimeMillis()) - Const.MAX_MESSAGE_DIFF_MS;
+        String initialCursor = IdUtil.timestampPrefix(lastPullTimeMillis);
 
         // 拉取时间
         String pullTime = Long.toString(System.currentTimeMillis());
 
         // 拉取消息
-        String startId = null;
+        String cursor = initialCursor;
         PageData<EccMessage> pageData = null;
         ChannelEnum channel = ChannelEnum.CHAT_PRIVATE_ECC;
         while (pageData == null || pageData.content().size() >= Const.MESSAGE_PULL_BATCH_SIZE) {
@@ -233,17 +235,13 @@ public class MessageService {
                 break;
             }
 
-            // 拉取消息：不限发送者，只要“到期之后、按消息 ID 升序”的这一批；类型拉回来再分发
+            // 拉取消息：不限发送者，只要“游标之后、按消息 ID 升序”的这一批；类型拉回来再分发
             pageData = messageApi.list(new MessageListReqVo(
                     null,                          // fromList：不限发送者
                     toList,                        // 接收者：自己 / 自己订阅的群聊
                     channel.name(),
-                    lastPullTime,                  // startTimestamp：上次拉取时间之前的不再要
-                    null,                          // endTimestamp：不限
-                    startId,                       // startId：升序拉取的游标
-                    null,                          // endId：升序拉取不用
+                    cursor,                        // 首个是时间前缀，之后是本批最后一条消息 ID
                     "ASC",
-                    1,
                     Const.MESSAGE_PULL_BATCH_SIZE
             ));
             log.info("接收到 {} 条消息", pageData.content().size());
@@ -252,13 +250,13 @@ public class MessageService {
             List<EccMessage> eccMessages = new ArrayList<>(pageData.content());
             eccMessages.sort((a, b) -> Objects.compare(a.getId(), b.getId(), Comparator.naturalOrder()));
 
-            // 去掉游标消息
-            if (startId != null && !eccMessages.isEmpty() && startId.equals(eccMessages.get(0).getId())) {
+            // 去掉游标消息（服务端用严格大于/小于，正常不会返回游标本身，这里兜底）
+            if (cursor != null && !eccMessages.isEmpty() && cursor.equals(eccMessages.get(0).getId())) {
                 eccMessages.remove(0);
             }
 
             // 更新游标
-            startId = eccMessages.isEmpty() ? null : eccMessages.get(eccMessages.size() - 1).getId();
+            cursor = eccMessages.isEmpty() ? null : eccMessages.get(eccMessages.size() - 1).getId();
 
             // 开始处理消息
             for (EccMessage eccMessage : eccMessages) {
@@ -278,7 +276,8 @@ public class MessageService {
                 // 切换到群聊通道
                 pageData = null;
                 channel = ChannelEnum.CHAT_GROUP_AES;
-                startId = null;
+                // 群聊通道同样要从时间起点开始，不能用私聊最后一条的 ID 当游标
+                cursor = initialCursor;
             }
         }
 
